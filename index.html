@@ -445,14 +445,29 @@
         torso.position.y = legH + (torsoH * 0.5); group.add(torso);
     group.torsoParts = torso;
 
-        // 腕
+        // 腕（上腕・前腕の2分割。全長・太さは従来通り、肘を軽く曲げられる）
         group.arms = [];
         [-1, 1].forEach((side, idx) => {
             const anchor = new THREE.Group();
             anchor.position.set(side * (torsoW * 0.6), legH + torsoH - (torsoW*0.15), 0);
             const armLen = h * 0.38;
-            const mesh = new THREE.Mesh(new THREE.BoxGeometry(torsoW*0.3, armLen, torsoW*0.3), bodyMat);
-            mesh.position.y = -armLen * 0.5; anchor.add(mesh); group.add(anchor); group.arms.push(anchor);
+            const armThick = torsoW * 0.3;
+            const half = armLen * 0.5;
+            const rootEmbed = armThick * 0.3;
+            const upper = new THREE.Mesh(new THREE.BoxGeometry(armThick, half + rootEmbed, armThick), bodyMat);
+            upper.position.y = -half * 0.5 + rootEmbed * 0.5;
+            anchor.add(upper);
+            const elbow = new THREE.Group();
+            elbow.position.y = -half;
+            const fore = new THREE.Mesh(new THREE.BoxGeometry(armThick, half, armThick), bodyMat);
+            fore.position.y = -half * 0.5;
+            elbow.add(fore);
+            anchor.add(elbow);
+            anchor.elbow = elbow;
+            anchor.fore = fore;
+            anchor.half = half;
+            anchor.side = side;
+            group.add(anchor); group.arms.push(anchor);
         });
 
         // 足
@@ -468,10 +483,14 @@
         const ctx = canvas.getContext('2d'); ctx.font = "bold 45px sans-serif"; ctx.fillStyle = "#333"; ctx.textAlign = "center";
         const displayName = name || (role === 'B' ? 'B' : 'A');
         ctx.fillText(`${displayName} (${heightCm.toFixed(1)}cm)`, 256, 64);
-        const spriteMaterial = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas) });
+        // ラベルは壁に遮られて白い矩形に切れないよう、深度で隠れない描画にする
+        const spriteMaterial = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas), transparent: true, depthTest: false, depthWrite: false });
         const sprite = new THREE.Sprite(spriteMaterial);
-        sprite.scale.set(1.5, 0.38, 1); 
-        sprite.position.y = h + 0.3; 
+        sprite.renderOrder = 10;
+        sprite.scale.set(0.95, 0.24, 1);
+        // 二人が前後に並ぶため、ラベル同士が重ならないよう左右へ少しずらす
+        // （Bは180°回転して立つので、ローカル+xが画面左側になる）
+        sprite.position.set(0.3, h + 0.3, 0);
         group.add(sprite);
         group.nameTag = sprite;
 
@@ -505,63 +524,90 @@
         personB.position.y = 0;
 
         const armLen = personB.userData.armLen;
-        
-        // 右にスライド（プラス方向）で高くなり、左にスライド（マイナス方向）で低くなるように符号を調整
-        let primaryArmAngleX = -Math.PI / 2 - armHeightOffset;
-
-        // 壁の前面位置（Z座標）は -0.1 (BoxGeometry奥行き0.2、中心0、表面は-0.1)
         const wallSurfaceZ = -0.1;
-
-        // 体にめり込まないように外側に逃がす動的計算
         const wA = personA.userData.width;
         const wB = personB.userData.width;
-        const armW = wB * 0.3; // 腕の太さ
-        const safeX = (wA * 0.5) + (armW * 0.5) + 0.03; // 安全な横位置
-        const shoulderX = wB * 0.6; // Bの肩のX位置
+        const armW = wB * 0.3;
+        // 腕の先端はAの頭・胴の横で壁に付く位置（マネキンの形は変えない）。
+        // 頭球の半径＋腕の半分の太さ＋余白より外側に置き、腕が頭を貫通しないようにする
+        const safeX = Math.max(
+            (wA * 0.5) + (armW * 0.65) + 0.035,
+            personA.headRadius + (armW * 0.5) + 0.03
+        );
+        const shoulderX = wB * 0.6;
+        const shoulderY = personB.arms[0].position.y;
 
-        let maxExtraZAngle = 0.0;
+        const aimArm = (arm, target, pole) => {
+            const S = arm.position.clone();
+            const v = target.clone().sub(S);
+            let d = v.length();
+            const maxD = armLen * 0.999;
+            if (d > maxD) { v.setLength(maxD); d = maxD; }
+            const dir = v.clone().normalize();
+            const a = d * 0.5;
+            const hh = Math.sqrt(Math.max(0, arm.half * arm.half - a * a));
+            const p = pole.clone().sub(dir.clone().multiplyScalar(pole.dot(dir)));
+            if (p.lengthSq() < 1e-6) p.set(0, -1, 0); else p.normalize();
+            const E = S.clone().addScaledVector(dir, a).addScaledVector(p, hh);
+            const H = S.clone().add(v);
+            const aim = (node, dirVec) => {
+                const dd = dirVec.clone().normalize();
+                node.rotation.set(0, 0, 0);
+                node.rotation.z = Math.asin(Math.max(-1, Math.min(1, dd.x)));
+                node.rotation.x = Math.atan2(-dd.z, -dd.y);
+            };
+            arm.rotation.set(0, 0, 0);
+            aim(arm, E.clone().sub(S));
+            arm.updateMatrix();
+            aim(arm.elbow, H.clone().sub(E).applyQuaternion(arm.quaternion.clone().invert()));
+            return H;
+        };
 
-        // 腕ごとに回転角を計算
-        const armAngles = personB.arms.map((arm, i) => {
+        // ドンする腕の先端の目標（Bローカル：+zが壁向き）。
+        // ドンらしく腕をほぼ伸ばし切り（全長の約99.5%）、肩から壁まで一直線に突く形にする
+        const donTargets = personB.arms.map((arm, i) => {
             const isLeft = (i === 0);
-            let doWallDon = false;
-            if (armType === 'both') {
-                doWallDon = true;
-            } else if (armType === 'right' && !isLeft) {
-                doWallDon = true;
-            } else if (armType === 'left' && isLeft) {
-                doWallDon = true;
-            }
-
-            if (doWallDon) {
-                let baseZAngle = 0.1;
-                if (shoulderX < safeX) {
-                    const neededShift = safeX - shoulderX;
-                    const extraAngle = Math.atan2(neededShift, armLen * 0.7);
-                    baseZAngle += extraAngle;
-                    // 最大の追加角度を記録
-                    if (extraAngle > maxExtraZAngle) {
-                        maxExtraZAngle = extraAngle;
-                    }
-                }
-                return { x: primaryArmAngleX, y: 0, z: isLeft ? -baseZAngle : baseZAngle, active: true };
-            } else {
-                return { x: 0, y: 0, z: 0, active: false };
-            }
+            const doDon = armType === 'both' || (armType === 'right' && !isLeft) || (armType === 'left' && isLeft);
+            if (!doDon) return null;
+            const side = arm.side;
+            const tx = side * Math.max(safeX, shoulderX + 0.02);
+            const ty = shoulderY + armHeightOffset * armLen * 0.85 + armLen * 0.12;
+            const dx = tx - arm.position.x, dy = ty - shoulderY;
+            const reach = armLen * 0.995;
+            const tz = Math.sqrt(Math.max(0.05, reach * reach - dx * dx - dy * dy));
+            return new THREE.Vector3(tx, ty, tz);
         });
+        const maxTz = Math.max(...donTargets.filter(Boolean).map(t => t.z));
+        // 腕の先端が壁面に接するあたりにBの立ち位置を置く（後段で正確に合わせる）
+        personB.position.z = wallSurfaceZ + armW * 0.5 + maxTz;
 
-        // 壁ドンする手が壁にちょうど接するようにBの立ち位置(Z)を逆算
-        const effectiveZAngle = 0.1 + maxExtraZAngle; // 外側に開いた最大角度
-        const handLocalZ = armLen * Math.sin(primaryArmAngleX) * Math.cos(effectiveZAngle);
-        personB.position.z = wallSurfaceZ - handLocalZ;
-
-        // 計算したポーズを各腕に適用
         personB.arms.forEach((arm, i) => {
-            const angles = armAngles[i];
-            arm.rotation.x = angles.x;
-            arm.rotation.y = angles.y;
-            arm.rotation.z = angles.z;
+            const side = arm.side;
+            if (donTargets[i]) {
+                // ほぼ伸ばし切った腕。肘はわずかに下・外へ逃がすだけにして、ドンの勢いを出す
+                aimArm(arm, donTargets[i], new THREE.Vector3(side * 0.35, -1, -0.15));
+            } else {
+                // 反対の腕は体の横に自然に下ろし、肘を軽く曲げる
+                const target = new THREE.Vector3(
+                    side * (shoulderX + armW * 0.35),
+                    shoulderY - armLen * 0.95,
+                    armLen * 0.06
+                );
+                aimArm(arm, target, new THREE.Vector3(side * 0.7, -0.25, -1));
+            }
         });
+
+        // ドンする腕の先端（前腕ボックスの壁側の面）が壁面にちょうど接するよう微調整。
+        // 手のひら等の形状追加はせず、元の腕の先端そのものを壁に付ける
+        personB.updateMatrixWorld(true);
+        let closestZ = Infinity;
+        personB.arms.forEach((arm, i) => {
+            if (donTargets[i]) {
+                const bb = new THREE.Box3().setFromObject(arm.fore);
+                closestZ = Math.min(closestZ, bb.min.z);
+            }
+        });
+        if (isFinite(closestZ)) personB.position.z += wallSurfaceZ - closestZ;
 
         walkGroup.add(personA, personB);
 
@@ -572,6 +618,8 @@
         personA.headParts.getWorldPosition(eyeWorldA);
         personB.headParts.getWorldPosition(eyeWorldB);
 
+        // 目線差シミュレーターと同じく、頭の上下角を相手の目の高さへ正確に合わせる。
+        // 角度の上限や首の傾きは入れず、両者の視線が一直線になるようにする（形状は変えない）。
         personA.headParts.lookAt(eyeWorldB);
         personB.headParts.lookAt(eyeWorldA);
 
@@ -607,7 +655,15 @@
                 centerPos.z + Math.cos(rotation.y) * Math.cos(rotation.x) * camDist
             );
             camera.lookAt(centerPos);
+            // 壁の裏側へ回り込んだ時に壁が視界を塞がないよう、
+            // カメラが壁面（z=-0.1）より後ろへ行くほど壁を薄くする。
+            // 正面・横からの見え方は従来通り（不透明度0.85）。
+            const wallFade = Math.max(0, Math.min(1, (0.5 - camera.position.z) / 1.0));
+            wall.material.opacity = 0.85 - wallFade * 0.77;
+            wall.material.depthWrite = wallFade < 0.5;
         } else {
+            wall.material.opacity = 0.85;
+            wall.material.depthWrite = true;
         const self = (currentView === 'A' ? personA : personB);
         // 地平線が傾かないよう、視点の「上」は常に世界の上方向に揃える
         camera.up.set(0, 1, 0);
@@ -658,12 +714,16 @@
             }
         }, { passive: true });
 
+        // タッチ処理は他の健全版（ハグ・座り抱っこ等）と全く同じ形にする。
+        // 以前は2本指でも isDragging が残り、ピンチ後に1本指へ戻ると
+        // 古い previousTouch との差分でカメラが跳んでいた。
         c.addEventListener('touchstart', e => {
-            isDragging = true;
             if (e.touches.length === 1) {
+                isDragging = true;
                 previousTouch = e.touches[0];
                 initialPinchDist = null;
             } else if (e.touches.length === 2 && currentView === '3rd') {
+                isDragging = false;
                 // ピンチ操作開始時の指の間の距離を測定
                 initialPinchDist = Math.hypot(
                     e.touches[0].clientX - e.touches[1].clientX,
@@ -672,19 +732,14 @@
             }
         }, { passive: false });
 
-        window.addEventListener('touchend', e => { 
-            if (e.touches.length < 2) {
-                initialPinchDist = null;
-            }
-            if (e.touches.length === 0) {
-                isDragging = false; 
-            }
+        window.addEventListener('touchend', () => {
+            isDragging = false;
+            previousTouch = null;
+            initialPinchDist = null;
         });
 
         window.addEventListener('touchmove', e => {
-            if(!isDragging) return;
-            
-            if (e.touches.length === 1 && previousTouch) {
+            if (e.touches.length === 1 && isDragging && previousTouch) {
                 if (e.cancelable) e.preventDefault(); 
                 const touch = e.touches[0];
                 move(touch.clientX - previousTouch.clientX, touch.clientY - previousTouch.clientY);
@@ -728,7 +783,8 @@
             personB.nameTag.visible = false;
         }
         
-        rotation.x = 0;
+        // 三人称へ戻った時は初期アングル（x:0.1, y:-0.4）と同じにする
+        rotation.x = currentView === '3rd' ? 0.1 : 0;
         rotation.y = currentView === '3rd' ? -0.4 : 0;
     }
 
